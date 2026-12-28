@@ -289,9 +289,110 @@ public final class Protocol {
 
     // ---------- XHTML -> 纯文本 ----------
 
+    /**
+     * 一个 &lt;pre&gt; 代码块在纯文本里的位置，以及块内每行的原始缩进。
+     *
+     * 缩进只记录不还原：纯文本每行仍被 trim 掉（与旧行为逐字符一致，章内偏移不动），
+     * 排版时由 PageView 用 LeadingMarginSpan 把视觉缩进补回来。
+     */
+    public static final class CodeBlock {
+        /** 块首行起始偏移（含）。 */
+        public int start;
+        /** 块末行结束偏移（不含）。 */
+        public int end;
+        /** 块内各行在纯文本里的起始偏移。 */
+        public int[] lineStart = new int[0];
+        /** 各行原始缩进，按半角空格个数计。 */
+        public int[] lineIndent = new int[0];
+    }
+
+    private static final Pattern PRE_OPEN = Pattern.compile("(?i)<\\s*pre\\b[^>]*>");
+    private static final Pattern PRE_CLOSE = Pattern.compile("(?i)<\\s*/\\s*pre\\s*>");
+    /** 私用区哨兵：> 0x20 所以 trim 不掉，也不是 '<' 所以不会被删标签那条规则吃掉。 */
+    private static final char PRE_IN = '\uE000';
+    private static final char PRE_OUT = '\uE001';
+
+    /** 插图占位符：在纯文本里独占一行，用 LineHeightSpan 撑高度，不往正文插额外字符。 */
+    public static final char IMG_MARK = '\uE002';
+
+    /**
+     * 一张插图在纯文本里的位置与显示参数。
+     * offset 对应纯文本里的 IMG_MARK 字符下标；偏移本身只占 1 个字符，所以按纯文本算出的
+     * 云端进度 / 书签偏移不会漂移（同字号下没图片时只是把那一行折进去，其余行位置不变）。
+     */
+    public static final class ImageBlock {
+        public int offset;
+        public String src = "";
+        /** 高宽比 = height / width；未知为 0，等图片解码后再回填。 */
+        public float ratio = 0f;
+        /** 原始宽度 px（data-w），未知为 0；用来避免小图标被放大成整页宽。 */
+        public int naturalWidth = 0;
+        /** style="width:NN%" 解析出的宽度百分比，默认 100。 */
+        public int widthPct = 100;
+        public String alt = "";
+
+        public ImageBlock(int offset, String src, float ratio, int naturalWidth, int widthPct) {
+            this.offset = offset;
+            this.src = src;
+            this.ratio = ratio;
+            this.naturalWidth = naturalWidth;
+            this.widthPct = widthPct;
+        }
+    }
+
+    /** 把协议地址里的相对路径与 //cdn 归一成可直接下载的 https 地址。 */
+    public static String normalizeImageUrl(String raw) {
+        if (raw == null) return "";
+        String u = raw.trim();
+        if (u.length() == 0 || u.startsWith("data:")) return "";
+        if (u.startsWith("//")) return "https:" + u;
+        if (u.startsWith("http://")) return "https://" + u.substring(7);
+        if (u.startsWith("https://") || u.startsWith("file:")) return u;
+        if (u.startsWith("/")) return BASE + u;
+        // 云端 HTML 里的相对图片基本都在 Images/ 下
+        if (u.startsWith("../")) return BASE + "/web/" + u.substring(3);
+        return BASE + "/web/" + u;
+    }
+
+    /** 选区/书签摘要里去掉插图占位符，避免出现不可见私用区字符。 */
+    public static String stripImageMarks(String s) {
+        if (s == null || s.indexOf(IMG_MARK) < 0) return s;
+        return s.replace(String.valueOf(IMG_MARK), "");
+    }
+
     public static String htmlToText(String html) {
+        return htmlToText(html, null);
+    }
+
+    /**
+     * @param blocks 非 null 时把 &lt;pre&gt; 代码块的位置与每行原始缩进记进来。
+     *               纯文本输出与不传时逐字符相同——代码块里的缩进和空行照样被折叠，
+     *               只是把「原本有多少缩进」记下来给排版用。
+     */
+    public static String htmlToText(String html, List<CodeBlock> blocks) {
+        return htmlToText(html, blocks, null);
+    }
+
+    /**
+     * 完整版 HTML 转纯文本。
+     * @param images 非 null 时提取 &lt;img&gt;：独占一行写成 IMG_MARK，并把位置与尺寸信息记进来；
+     *               为 null 时保持原行为（图片标签直接剥掉），保证旧调用与测试逐字符一致。
+     */
+    public static String htmlToText(String html, List<CodeBlock> blocks, List<ImageBlock> images) {
         if (html == null) return "";
         String s = html.replaceAll("(?is)<(script|style)[^>]*>.*?</\\1>", " ");
+        List<ImageBlock> pendingImgs = null;
+        if (images != null) {
+            pendingImgs = new ArrayList<ImageBlock>();
+            s = replaceImages(s, pendingImgs);
+        }
+        int imgCursor = 0;
+        // <pre> 必须赶在块级规则之前换成哨兵：下面那条 <\s*(p|div|...)[^>]*> 会把 <pre> 当成
+        // <p> 吃掉（p 之后的 [^>]* 匹配 "re"），换成哨兵就再也匹配不到了。
+        // 开标签带上换行是因为旧行为里 <pre> 会被那条规则换成 \n，输出必须逐字符不变；
+        // 闭标签不带：旧行为里 </pre> 只是被删标签，不产生换行。
+        s = PRE_OPEN.matcher(s).replaceAll("\n" + PRE_IN);
+        s = PRE_CLOSE.matcher(s).replaceAll(String.valueOf(PRE_OUT));
         s = s.replaceAll("(?i)<\\s*br\\s*/?>", "\n");
         s = s.replaceAll("(?i)</\\s*(p|div|h[1-6]|li|tr|blockquote|section)\\s*>", "\n");
         s = s.replaceAll("(?i)<\\s*(p|div|h[1-6]|li|tr|blockquote|section)[^>]*>", "\n");
@@ -303,8 +404,59 @@ public final class Protocol {
         s = decodeNumeric(s).replaceAll("&[a-zA-Z]+;", "");
         StringBuilder out = new StringBuilder(s.length());
         boolean lastBlank = true;
+        boolean inCode = false;
+        CodeBlock cur = null;
+        int[] ls = new int[8];
+        int[] li = new int[8];
+        int ln = 0;
         for (String line : s.split("\n")) {
-            String t = line.trim().replace('\u00a0', ' ');
+            StringBuilder clean = new StringBuilder(line.length());
+            int indent = 0;
+            boolean atHead = true;
+            boolean codeChars = false;
+            for (int k = 0; k < line.length(); k++) {
+                char c = line.charAt(k);
+                if (c == PRE_IN) { inCode = true; continue; }
+                if (c == PRE_OUT) { inCode = false; continue; }
+                if (inCode) codeChars = true;
+                // 代码行行首的空白只计数、不进正文：后面 trim 本来也会丢掉它，
+                // 提前跳过才能把「原本缩了多少」记准。
+                if (inCode && atHead && (c == ' ' || c == '\t' || c == '\u00a0')) {
+                    indent++;
+                    continue;
+                }
+                atHead = false;
+                clean.append(c);
+            }
+            String t = clean.toString().trim().replace('\u00a0', ' ');
+            if (images != null && t.indexOf(IMG_MARK) >= 0) {
+                if (cur != null) {
+                    flushBlock(blocks, cur, ls, li, ln);
+                    cur = null;
+                }
+                // 插图独占一行：所在段落里的文字与插图拆开，使插图不被首行缩进、不与文字挤一行。
+                String[] segs = t.split(String.valueOf(IMG_MARK), -1);
+                for (int si = 0; si < segs.length; si++) {
+                    String seg = segs[si].trim();
+                    if (seg.length() > 0) {
+                        if (out.length() > 0 && !lastBlank) out.append('\n');
+                        out.append(seg);
+                        lastBlank = false;
+                    }
+                    if (si < segs.length - 1 && imgCursor < pendingImgs.size()) {
+                        if (out.length() > 0 && out.charAt(out.length() - 1) != '\n') out.append('\n');
+                        int markPos = out.length();
+                        out.append(IMG_MARK);
+                        ImageBlock f = pendingImgs.get(imgCursor++);
+                        ImageBlock ib = new ImageBlock(markPos, f.src, f.ratio, f.naturalWidth, f.widthPct);
+                        ib.alt = f.alt;
+                        images.add(ib);
+                        out.append('\n');
+                        lastBlank = true;
+                    }
+                }
+                continue;
+            }
             if (t.length() == 0) {
                 if (!lastBlank) {
                     out.append('\n');
@@ -312,11 +464,84 @@ public final class Protocol {
                 }
             } else {
                 if (out.length() > 0 && !lastBlank) out.append('\n');
+                int lineStart = out.length();
                 out.append(t);
                 lastBlank = false;
+                if (codeChars) {
+                    if (cur == null) {
+                        cur = new CodeBlock();
+                        cur.start = lineStart;
+                        ln = 0;
+                    }
+                    if (ln == ls.length) {
+                        ls = java.util.Arrays.copyOf(ls, ls.length * 2);
+                        li = java.util.Arrays.copyOf(li, li.length * 2);
+                    }
+                    ls[ln] = lineStart;
+                    li[ln] = indent;
+                    ln++;
+                    cur.end = out.length();
+                } else if (cur != null) {
+                    flushBlock(blocks, cur, ls, li, ln);
+                    cur = null;
+                }
             }
         }
+        if (cur != null) flushBlock(blocks, cur, ls, li, ln);
         return out.toString().trim();
+    }
+
+    private static String replaceImages(String s, List<ImageBlock> found) {
+        Matcher m = Pattern.compile("(?is)<img\\b[^>]*>").matcher(s);
+        StringBuffer sb = new StringBuffer(s.length());
+        while (m.find()) {
+            String tag = m.group();
+            String src = attrOf(tag, "src");
+            if (src == null || src.length() == 0) src = attrOf(tag, "data-src");
+            src = normalizeImageUrl(src);
+            if (src.length() == 0) continue;
+            float ratio = parseFloat(attrOf(tag, "data-ratio"), 0f);
+            int w = (int) parseFloat(attrOf(tag, "data-w"), 0f);
+            String style = attrOf(tag, "style");
+            int pct = 100;
+            if (style != null) {
+                Matcher pm = Pattern.compile("(?i)width\\s*:\\s*([0-9.]+)%").matcher(style);
+                if (pm.find()) {
+                    float v = parseFloat(pm.group(1), 100f);
+                    if (v >= 10 && v <= 100) pct = Math.round(v);
+                }
+            }
+            ImageBlock ib = new ImageBlock(0, src, ratio, w, pct);
+            String alt = attrOf(tag, "alt");
+            ib.alt = alt == null ? "" : alt;
+            found.add(ib);
+            m.appendReplacement(sb, Matcher.quoteReplacement("\n" + IMG_MARK + "\n"));
+        }
+        m.appendTail(sb);
+        return sb.toString();
+    }
+
+    private static String attrOf(String tag, String name) {
+        Matcher m = Pattern.compile("(?i)(?:^|\\s)" + name + "\\s*=\\s*([\"'])(.*?)\\1").matcher(tag);
+        return m.find() ? m.group(2) : null;
+    }
+
+    private static float parseFloat(String s, float def) {
+        if (s == null) return def;
+        try {
+            String v = s.trim().replace("px", "").trim();
+            float f = Float.parseFloat(v);
+            return f > 0 && f < 100000 ? f : def;
+        } catch (Exception e) {
+            return def;
+        }
+    }
+
+    private static void flushBlock(List<CodeBlock> blocks, CodeBlock cur, int[] ls, int[] li, int n) {
+        if (blocks == null) return;
+        cur.lineStart = java.util.Arrays.copyOf(ls, n);
+        cur.lineIndent = java.util.Arrays.copyOf(li, n);
+        blocks.add(cur);
     }
 
     /**
@@ -329,6 +554,12 @@ public final class Protocol {
      * 空章节清空。title 为空或正文不以标题开头时原样返回。
      */
     public static String dropRepeatTitle(String text, String title) {
+        return dropRepeatTitle(text, title, null);
+    }
+
+    /** 去重标题的同时平移插图占位偏移，避免图片位置错位。 */
+    public static String dropRepeatTitle(String text, String title,
+                                        List<ImageBlock> images) {
         if (text == null || title == null) return text;
         String want = normTitle(title);
         if (want.length() == 0) return text;
@@ -340,6 +571,19 @@ public final class Protocol {
         for (int i = drop; i < lines.length; i++) {
             if (out.length() > 0) out.append('\n');
             out.append(lines[i]);
+        }
+        // 算出被删掉的前缀在原文里占多少字符
+        int cut = 0;
+        for (int i = 0; i < drop; i++) {
+            String needle = lines[i];
+            int at = text.indexOf(needle, cut);
+            cut = at < 0 ? cut : at + needle.length() + 1;
+        }
+        if (images != null) {
+            for (int i = 0; i < images.size(); i++) {
+                ImageBlock b = images.get(i);
+                b.offset = Math.max(0, b.offset - cut);
+            }
         }
         return out.toString();
     }
@@ -406,7 +650,7 @@ public final class Protocol {
         int n = Math.min(textEnd, plainText.length());
         for (int t = 0; t < n; t++) {
             char tc = plainText.charAt(t);
-            if (Character.isWhitespace(tc)) continue;
+            if (Character.isWhitespace(tc) || tc == IMG_MARK) continue;
             while (p < plain.length() && plain.charAt(p) != tc) {
                 if (!Character.isWhitespace(plain.charAt(p))
                         && plain.charAt(p) != '\u00a0') {

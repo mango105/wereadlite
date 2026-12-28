@@ -4,17 +4,28 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Typeface;
 import android.text.Layout;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.StaticLayout;
 import android.text.TextPaint;
 import android.text.TextUtils;
+import android.graphics.Bitmap;
 import android.text.style.BackgroundColorSpan;
 import android.text.style.LeadingMarginSpan;
+import android.text.style.LineHeightSpan;
+import android.text.style.TypefaceSpan;
 import android.util.TypedValue;
 import android.view.MotionEvent;
 import android.view.View;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /** 手动分页的正文视图：黑白直绘，无动画。 */
 public class PageView extends View {
@@ -58,6 +69,9 @@ public class PageView extends View {
     private final Paint rulePaint = new Paint();
     private final Paint footerPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint captionPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+    /** 代码行度量：等宽字体下一个空格多宽，用来把原始缩进换算成像素。 */
+    private final TextPaint monoPaint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint codeBgPaint = new Paint();
     private String text = "";
     private int[] starts = new int[]{0};
     private int index;
@@ -83,6 +97,19 @@ public class PageView extends View {
     /** 高亮区间：[s0,e0,s1,e1,...] 章内绝对偏移，与 kinds 一一对应。 */
     private int[] hlRanges = new int[0];
     private int[] hlKinds = new int[0];
+    /** 代码块区间 [s0,e0,s1,e1,...] 与块内各行（起始偏移 / 原始缩进空格数），均按偏移升序。 */
+    private int[] codeRanges = new int[0];
+    private int[] codeLineStart = new int[0];
+    private int[] codeLineIndent = new int[0];
+
+    // ---------------- 插图 ----------------
+    /** 当前章插图列表，offset 对应 text 里的 IMG_MARK。 */
+    private List<Protocol.ImageBlock> images = new ArrayList<Protocol.ImageBlock>();
+    private Map<Integer, Protocol.ImageBlock> imageByOffset = new HashMap<Integer, Protocol.ImageBlock>();
+    private final Map<String, Bitmap> bitmaps = new HashMap<String, Bitmap>();
+    private final Set<String> loading = new HashSet<String>();
+    private int imageEpoch = 0;
+
     private SelectListener selectListener;
     private int selStart = -1;
     private int selEnd = -1;
@@ -99,7 +126,7 @@ public class PageView extends View {
         public void run() {
             if (movedFar || longFired) return;
             int off = offsetFor(downX, downY);
-            if (off < 0) return;
+            if (off < 0 || off >= text.length() || text.charAt(off) == Protocol.IMG_MARK) return;
             longFired = true;
             selecting = true;
             selectWord(off);
@@ -118,6 +145,9 @@ public class PageView extends View {
         rulePaint.setStrokeWidth(1f);
         footerPaint.setColor(Color.BLACK);
         captionPaint.setColor(0xFF8A8A8A);
+        monoPaint.setTypeface(Typeface.MONOSPACE);
+        // 代码块底色：墨水屏上再浅一档，避开本地划线(0x33)/书友划线(0x1E)的灰阶
+        codeBgPaint.setColor(0x14000000);
         setBackgroundColor(Color.WHITE);
         applyMetrics();
     }
@@ -200,6 +230,86 @@ public class PageView extends View {
         invalidateRegion(s, e);
     }
 
+    /**
+     * 设置代码块（&lt;pre&gt;）区间并重绘。区间是章内绝对偏移，与分页无关；
+     * 块内每行的原始缩进用 span 补回视觉缩进，不往正文插字符，偏移与云端进度、本地书签保持一致。
+     */
+    public void setCodeBlocks(List<Protocol.CodeBlock> blocks) {
+        if (blocks == null || blocks.isEmpty()) {
+            codeRanges = new int[0];
+            codeLineStart = new int[0];
+            codeLineIndent = new int[0];
+        } else {
+            int n = blocks.size();
+            int lines = 0;
+            for (int i = 0; i < n; i++) lines += blocks.get(i).lineStart.length;
+            int[] r = new int[n * 2];
+            int[] ls = new int[lines];
+            int[] li = new int[lines];
+            int p = 0;
+            for (int i = 0; i < n; i++) {
+                Protocol.CodeBlock b = blocks.get(i);
+                r[i * 2] = b.start;
+                r[i * 2 + 1] = b.end;
+                System.arraycopy(b.lineStart, 0, ls, p, b.lineStart.length);
+                System.arraycopy(b.lineIndent, 0, li, p, b.lineIndent.length);
+                p += b.lineStart.length;
+            }
+                codeRanges = r;
+            codeLineStart = ls;
+            codeLineIndent = li;
+        }
+        layout = null;
+        layoutStart = -1;
+        invalidate();
+    }
+
+    /** 设置本章插图列表（offset 指向 text 里的 IMG_MARK）。 */
+    public void setImages(List<Protocol.ImageBlock> list) {
+        images = list == null ? new ArrayList<Protocol.ImageBlock>() : list;
+        imageByOffset.clear();
+        bitmaps.clear();
+        loading.clear();
+        imageEpoch++;
+        for (Protocol.ImageBlock b : images) {
+            if (b != null && b.offset >= 0) {
+                imageByOffset.put(Integer.valueOf(b.offset), b);
+            }
+        }
+        layout = null;
+        layoutStart = -1;
+        invalidate();
+    }
+
+    /** 段落起始偏移是否正好是某条代码行；是则返回其下标，否则 -1。 */
+    private int codeLineIndex(int offset) {
+        int lo = 0;
+        int hi = codeLineStart.length - 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            if (codeLineStart[mid] == offset) return mid;
+            if (codeLineStart[mid] < offset) lo = mid + 1;
+            else hi = mid - 1;
+        }
+        return -1;
+    }
+
+    /** 章内偏移是否落在某个代码块区间里。 */
+    private boolean inCodeBlock(int offset) {
+        for (int i = 0; i + 1 < codeRanges.length; i += 2) {
+            if (offset >= codeRanges[i] && offset < codeRanges[i + 1]) return true;
+            if (codeRanges[i] > offset) break;
+        }
+        return false;
+    }
+
+    /** 代码行左侧缩进：内边距 + 原始缩进（按等宽字体的空格宽换算）。 */
+    private int codeIndentPx(int spaces) {
+        int pad = dp(6);
+        if (spaces <= 0) return pad;
+        return pad + (int) (monoPaint.measureText(" ") * spaces + 0.5f);
+    }
+
     public void setSelectListener(SelectListener l) {
         selectListener = l;
     }
@@ -232,7 +342,7 @@ public class PageView extends View {
     public String selectionText() {
         if (!hasSelection()) return "";
         int to = Math.min(selEnd, text.length());
-        return text.substring(Math.min(selStart, to), to);
+        return Protocol.stripImageMarks(text.substring(Math.min(selStart, to), to));
     }
 
     /** 选区首行在视图里的 Y（含 margin），弹菜单贴着它上方。 */
@@ -306,8 +416,10 @@ public class PageView extends View {
     }
 
     private void applyFontSize() {
-        paint.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSizeSp,
-                getResources().getDisplayMetrics()));
+        float size = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, fontSizeSp,
+                getResources().getDisplayMetrics());
+        paint.setTextSize(size);
+        monoPaint.setTextSize(size);
     }
 
     public void setText(String content, boolean startAtEnd, int offset) {
@@ -418,8 +530,9 @@ public class PageView extends View {
     }
 
     private StaticLayout layoutOf(int start, int end, int width) {
-        return new StaticLayout(styledParagraphs(start, end), paint, width,
+        StaticLayout l = new StaticLayout(styledParagraphs(start, end, width), paint, width,
                 Layout.Alignment.ALIGN_NORMAL, lineSpacing(), 0f, false);
+        return l;
     }
 
     /**
@@ -430,7 +543,7 @@ public class PageView extends View {
      * - 一页从段落中间开始时，第一段是上一页的续行，不能再缩一次；
      * - 原文本身带前导空格的 TXT，只补到设定宽度，避免叠成双倍缩进。
      */
-    private CharSequence styledParagraphs(int start, int end) {
+    private CharSequence styledParagraphs(int start, int end, int bodyWidth) {
         CharSequence raw = text.subSequence(start, end);
         if (start >= end) return raw;
         SpannableStringBuilder ssb = new SpannableStringBuilder(raw);
@@ -438,13 +551,34 @@ public class PageView extends View {
         int want = (int) (paint.getTextSize() * 0.5f * indentCells + 0.5f);
         int para = 0;
         boolean fresh = start == 0 || text.charAt(start - 1) == '\n';
-        boolean anySpan = indentCells > 0 || hlRanges.length > 0 || selStart >= 0;
+        boolean anySpan = indentCells > 0 || hlRanges.length > 0 || selStart >= 0
+                || codeRanges.length > 0 || !images.isEmpty();
         if (!anySpan) return raw;
         applyHighlightSpans(ssb, start);
         boolean doIndent = indentCells > 0;
         for (int i = 0; i <= n; i++) {
             if (i < n && ssb.charAt(i) != '\n') continue;
-            if (fresh && i > para) {
+            // 插图行：用 LineHeightSpan 撑开高度，绘制统一在 drawImages() 里按行处理
+            boolean isImgLine = i > para && ssb.charAt(para) == Protocol.IMG_MARK;
+            if (isImgLine) {
+                Protocol.ImageBlock ib = imageByOffset.get(Integer.valueOf(start + para));
+                if (ib != null) {
+                    int[] wh = imageSize(ib, bodyWidth);
+                    ssb.setSpan(new ImgHeightSpan(wh[1]), para, para + 1,
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                }
+                para = i + 1;
+                fresh = true;
+                continue;
+            }
+            int codeIdx = i > para ? codeLineIndex(start + para) : -1;
+            if (codeIdx >= 0) {
+                int w = codeIndentPx(codeLineIndent[codeIdx]);
+                ssb.setSpan(new LeadingMarginSpan.Standard(w, w), para, i,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                ssb.setSpan(new TypefaceSpan("monospace"), para, i,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            } else if (fresh && i > para) {
                 if (doIndent) {
                     int extra = want - leadingBlankWidth(ssb, para, i);
                     if (extra > 0) {
@@ -534,6 +668,7 @@ public class PageView extends View {
 
     /** 长按取词：拉丁/数字按连续段，中文单字起选——CJK 连选会一次选中整段。 */
     private void selectWord(int off) {
+        if (off < 0 || off >= text.length() || text.charAt(off) == Protocol.IMG_MARK) return;
         int s = off;
         int e = off + 1;
         char c = text.charAt(Math.min(off, text.length() - 1));
@@ -610,7 +745,10 @@ public class PageView extends View {
         }
         canvas.save();
         canvas.translate(margin, margin);
+        drawCodeBackground(canvas, layout, w);
         if (layout != null) layout.draw(canvas);
+        drawImages(canvas);
+        prefetchImages();
         if (selStart >= 0 && selEnd > selStart && layout != null) drawHandles(canvas, layout);
         canvas.restore();
 
@@ -647,6 +785,34 @@ public class PageView extends View {
                 float capX = margin + leftW + gap + (avail - capW) / 2f;
                 canvas.drawText(s, capX, baseY, captionPaint);
             }
+        }
+    }
+
+    /**
+     * 代码块底色：整行宽的浅灰底，连续的代码行合并成一块。
+     * 画在 layout.draw 之前，所以划线/选区的 BackgroundColorSpan 仍叠在文字下面那一层。
+     * 按行判断而不是按块画矩形，跨页时代码块在页首/页尾自然截断，不会画出半块。
+     */
+    private void drawCodeBackground(Canvas canvas, StaticLayout l, int width) {
+        if (l == null || codeRanges.length == 0) return;
+        int pageStart = starts[index];
+        int n = l.getLineCount();
+        int pad = dp(3);
+        int i = 0;
+        while (i < n) {
+            if (!inCodeBlock(pageStart + l.getLineStart(i))) {
+                i++;
+                continue;
+            }
+            int top = l.getLineTop(i);
+            int bottom = l.getLineBottom(i);
+            int j = i + 1;
+            while (j < n && inCodeBlock(pageStart + l.getLineStart(j))) {
+                bottom = l.getLineBottom(j);
+                j++;
+            }
+            canvas.drawRect(0, top - pad, width, bottom + pad, codeBgPaint);
+            i = j;
         }
     }
 
@@ -744,5 +910,155 @@ public class PageView extends View {
 
     private int dp(int v) {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    /**
+     * 插图显示宽高：宽度不超过正文宽（可按 style width 百分比收窄；小图标也不放大超过原宽 1.5 倍）；
+     * 高度严格限制在一页可用高度以内，保证一张图永远不会被跨页切断。
+     */
+    private int[] imageSize(Protocol.ImageBlock ib, int bodyWidth) {
+        int avail = getHeight() - margin - footerHeight - dp(12);
+        int maxH = Math.max(dp(80), (int) (avail / Math.max(1f, lineSpacing())));
+        float ratio = ib.ratio;
+        Bitmap bmp = bitmaps.get(ib.src);
+        if (bmp != null && !bmp.isRecycled() && bmp.getWidth() > 0) {
+            ratio = (float) bmp.getHeight() / bmp.getWidth();
+        }
+        if (ratio <= 0.01f || ratio > 10f) ratio = 0.66f; // 未拿到尺寸先按 3:2 占位
+        float w = bodyWidth * (ib.widthPct / 100f);
+        if (ib.naturalWidth > 0) {
+            float naturalPx = ib.naturalWidth * (getResources().getDisplayMetrics().density / 1.6f);
+            float cap = Math.max(naturalPx * 1.25f, bodyWidth * 0.45f);
+            if (w > cap) w = cap;
+        }
+        int pw = Math.max(dp(48), Math.round(w));
+        int ph = Math.round(pw * ratio);
+        if (ph > maxH) {
+            ph = maxH;
+            pw = Math.max(1, Math.round(ph / ratio));
+        }
+        return new int[]{pw, ph};
+    }
+
+    private void requestImage(final Protocol.ImageBlock ib) {
+        if (loading.contains(ib.src) || bitmaps.containsKey(ib.src)) return;
+        loading.add(ib.src);
+        final int epoch = imageEpoch;
+        final int[] box = imageSize(ib, Math.max(dp(100), getWidth() - margin * 2));
+        Illustrations.load(ib.src, box[0], box[1], new Illustrations.Callback() {
+            @Override
+            public void onImage(String key, Bitmap bmp) {
+                loading.remove(ib.src);
+                if (epoch != imageEpoch) return;
+                if (bmp == null) {
+                    // 下载失败画一个浅框即可，不反复重试打爆网络
+                    ib.ratio = ib.ratio > 0 ? ib.ratio : 0.5f;
+                    failedImages.add(ib.src);
+                    layout = null;
+                    layoutStart = -1;
+                    invalidate();
+                    return;
+                }
+                bitmaps.put(ib.src, bmp);
+                // 拿到真实尺寸后只重排一次（分页行数可能因图片变矮而减少），保持当前阅读位置
+                int off = currentOffset();
+                if (getWidth() > 0) {
+                    paginate();
+                    index = pageOf(off);
+                }
+                layout = null;
+                layoutStart = -1;
+                invalidate();
+            }
+        });
+    }
+
+    private final Set<String> failedImages = new HashSet<String>();
+    private final Paint imgPlaceholderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+    /** 只负责把 IMG_MARK 所在行撑成图片高度（图片本身在 drawImages 里画）。 */
+    private static final class ImgHeightSpan implements LineHeightSpan {
+        private final int h;
+
+        ImgHeightSpan(int h) {
+            this.h = h;
+        }
+
+        @Override
+        public void chooseHeight(CharSequence text, int start, int end, int spanstartv,
+                                 int v, Paint.FontMetricsInt fm) {
+            fm.top = 0;
+            fm.ascent = -h;
+            fm.bottom = 0;
+            fm.descent = 0;
+        }
+    }
+
+    /** 在当前页的 StaticLayout 上逐行查找 IMG_MARK，按行区域居中画 Bitmap。 */
+    private void drawImages(Canvas canvas) {
+        if (images.isEmpty() || layout == null) return;
+        int bodyWidth = getWidth() - margin * 2;
+        int pageStart = starts[index];
+        int pageEnd = index + 1 < starts.length ? starts[index + 1] : text.length();
+        int nLines = layout.getLineCount();
+        for (int i = 0; i < nLines; i++) {
+            int ls = layout.getLineStart(i);
+            int abs = pageStart + ls;
+            if (abs >= pageEnd) break;
+            if (text.charAt(Math.min(abs, text.length() - 1)) != Protocol.IMG_MARK) continue;
+            Protocol.ImageBlock ib = imageByOffset.get(Integer.valueOf(abs));
+            if (ib == null) continue;
+            int top = layout.getLineTop(i);
+            int bottom = layout.getLineBottom(i);
+            if (bottom < 0 || top > getHeight()) continue;
+            drawOneImage(canvas, ib, bodyWidth, top, bottom);
+        }
+    }
+
+    private void drawOneImage(Canvas canvas, Protocol.ImageBlock ib, int bodyWidth, int top, int bottom) {
+        int[] wh = imageSize(ib, bodyWidth);
+        int w = wh[0];
+        int h = wh[1];
+        float lineH = bottom - top;
+        if (lineH > 0 && lineH < h) h = (int) lineH;
+        float drawX = Math.max(0, (bodyWidth - w) / 2f);
+        float drawY = top + Math.max(0, (lineH - h) / 2f);
+        Bitmap bmp = bitmaps.get(ib.src);
+        if (bmp != null && !bmp.isRecycled()) {
+            float scale = Math.min(w / (float) bmp.getWidth(), h / (float) bmp.getHeight());
+            float rw = bmp.getWidth() * scale;
+            float rh = bmp.getHeight() * scale;
+            float rx = (bodyWidth - rw) / 2f;
+            float ry = drawY + (h - rh) / 2f;
+            canvas.drawBitmap(bmp, new android.graphics.Rect(0, 0, bmp.getWidth(), bmp.getHeight()),
+                    new android.graphics.RectF(rx, ry, rx + rw, ry + rh), null);
+            return;
+        }
+        if (!failedImages.contains(ib.src) && !loading.contains(ib.src)) requestImage(ib);
+        imgPlaceholderPaint.setStyle(Paint.Style.STROKE);
+        imgPlaceholderPaint.setStrokeWidth(1f);
+        imgPlaceholderPaint.setColor(0xFFBBBBBB);
+        canvas.drawRect(drawX, drawY, drawX + w, drawY + h, imgPlaceholderPaint);
+        imgPlaceholderPaint.setStyle(Paint.Style.FILL);
+        imgPlaceholderPaint.setColor(0xFF999999);
+        imgPlaceholderPaint.setTextSize(dp(11));
+        imgPlaceholderPaint.setTextAlign(Paint.Align.CENTER);
+        String tip = failedImages.contains(ib.src) ? "插图加载失败" : "插图加载中…";
+        canvas.drawText(tip, drawX + w / 2f, drawY + h / 2f, imgPlaceholderPaint);
+        imgPlaceholderPaint.setTextAlign(Paint.Align.LEFT);
+    }
+
+    /** 预加载当前页及后面 2 页里的插图，避免翻到那一页才临时下载撑高重排。 */
+    private void prefetchImages() {
+        if (images.isEmpty() || starts.length == 0) return;
+        int lastPage = Math.min(starts.length - 1, index + 2);
+        int from = starts[Math.max(0, index)];
+        int to = lastPage + 1 < starts.length ? starts[lastPage + 1] : text.length();
+        int count = 0;
+        for (Protocol.ImageBlock ib : images) {
+            if (ib.offset < from || ib.offset >= to) continue;
+            if (count++ >= 8) break;
+            requestImage(ib);
+        }
     }
 }

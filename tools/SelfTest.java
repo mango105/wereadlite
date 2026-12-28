@@ -197,6 +197,82 @@ public class SelfTest {
         eq("html 未知实体丢弃", Protocol.htmlToText("a&xyz;b"), "ab");
         eq("html 空白折叠", Protocol.htmlToText("  <div> 甲 </div>\n\n\n<div>乙</div>  "), "甲\n乙");
         eq("html 空", Protocol.htmlToText(null), "");
+
+        // ---- 代码块（<pre>）：纯文本必须与旧行为逐字符相同，区间与原始缩进另外记出来 ----
+        java.util.List<Protocol.CodeBlock> blocks =
+                new java.util.ArrayList<Protocol.CodeBlock>();
+        String codeText = Protocol.htmlToText(
+                "<p>正文</p><pre>int a;\n    int b;</pre><p>尾</p>", blocks);
+        eq("代码块文本不变", codeText, "正文\nint a;\nint b;\n尾");
+        eq("代码块个数", blocks.size(), 1);
+        Protocol.CodeBlock b0 = blocks.get(0);
+        eq("代码块起点", b0.start, 3);
+        eq("代码块终点", b0.end, 16);
+        eq("代码块行数", b0.lineStart.length, 2);
+        eq("代码行起点", b0.lineStart[1], 10);
+        eq("代码行缩进", b0.lineIndent[1], 4);
+        eq("代码首行缩进", b0.lineIndent[0], 0);
+        eq("代码块内实体照常解码",
+                Protocol.htmlToText("<pre>if (a &lt; b) {</pre>"), "if (a < b) {");
+        java.util.List<Protocol.CodeBlock> none =
+                new java.util.ArrayList<Protocol.CodeBlock>();
+        Protocol.htmlToText("<p>一</p><p>二</p>", none);
+        yes("无 pre 不产生代码块", none.isEmpty());
+        eq("带块与不带块输出一致",
+                Protocol.htmlToText("<pre>a\n  b</pre>"), "a\nb");
+
+        // ---- 插图：<img> 变成独占一行的 IMG_MARK，记录 URL / 高宽比 / 宽度百分比 ----
+        java.util.List<Protocol.ImageBlock> imgs =
+                new java.util.ArrayList<Protocol.ImageBlock>();
+        String imgHtml = "<p>上文介绍</p>"
+                + "<p class=\"pic\"><img src=\"https://res.weread.qq.com/wrepub/epub_1_2\" data-ratio=\"0.5\" data-w=\"800px\" style=\"width:50%;\"/></p>"
+                + "<p>下文说明</p>";
+        String imgText = Protocol.htmlToText(imgHtml, null, imgs);
+        eq("插图转纯文本占位", imgText,
+                "上文介绍\n" + Protocol.IMG_MARK + "\n下文说明");
+        eq("插图数量", imgs.size(), 1);
+        eq("插图占位偏移", imgs.get(0).offset, imgText.indexOf(Protocol.IMG_MARK));
+        eq("插图 URL 原样保留", imgs.get(0).src, "https://res.weread.qq.com/wrepub/epub_1_2");
+        okNear("插图高宽比", imgs.get(0).ratio, 0.5f);
+        eq("插图原始宽度解析", imgs.get(0).naturalWidth, 800);
+        eq("插图宽度百分比解析", imgs.get(0).widthPct, 50);
+
+        // 纯图片章节：只有一张图，正文占位符长度为 1 且 images 非空
+        java.util.List<Protocol.ImageBlock> onlyImg =
+                new java.util.ArrayList<Protocol.ImageBlock>();
+        String onlyText = Protocol.htmlToText(
+                "<html><body><img src=\"//res.weread.qq.com/a.jpg\" data-ratio=\"1.44\"/></body></html>",
+                null, onlyImg);
+        eq("纯图章节正文只有一个占位符", onlyText, String.valueOf(Protocol.IMG_MARK));
+        eq("纯图章节插图数", onlyImg.size(), 1);
+        eq("协议相对图片地址补全 https:", onlyImg.get(0).src, "https://res.weread.qq.com/a.jpg");
+        eq("缺省宽度百分比为 100", onlyImg.get(0).widthPct, 100);
+
+        // 不传 images 参数时维持旧行为（直接剥掉 img），确保不影响现有调用
+        eq("不传 images 参数剥掉 img", Protocol.htmlToText("<p>甲</p><img src=\"x.jpg\"/><p>乙</p>"), "甲\n乙");
+
+        // 段内小图标独占一行，前后文字不与图片同行
+        java.util.List<Protocol.ImageBlock> inline =
+                new java.util.ArrayList<Protocol.ImageBlock>();
+        String inlineText = Protocol.htmlToText(
+                "<p><img src=\"https://a.com/i.png\"/>功能并不总是影响架构。</p>", null, inline);
+        eq("段首小图标独立成行", inlineText,
+                String.valueOf(Protocol.IMG_MARK) + "\n功能并不总是影响架构。");
+
+        // 书签摘要/选区文本清理 IMG_MARK
+        eq("摘要去掉插图占位符", Protocol.stripImageMarks("前" + Protocol.IMG_MARK + "后"), "前后");
+
+        // htmlRange 跨插图对齐：选图后方的文字仍能映射回原始 HTML 索引
+        int after = imgText.indexOf("下文");
+        int[] range = Protocol.htmlRange(imgHtml, imgText, after, after + 4);
+        yes("插图后文字 htmlRange 非空", range != null);
+        if (range != null) {
+            eq("htmlRange 起点指向原文‘下’字", range[0], imgHtml.indexOf("下文"));
+        }
+    }
+
+    static void okNear(String name, float actual, float expect) {
+        eq(name, Math.abs(actual - expect) < 0.001f, true);
     }
 
     static void testDropRepeatTitle() {

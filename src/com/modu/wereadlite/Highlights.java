@@ -150,6 +150,7 @@ final class Highlights {
         StringBuilder sb = new StringBuilder();
         for (int i = from; i < to && sb.length() < EXCERPT_LEN; i++) {
             char c = text.charAt(i);
+            if (c == Protocol.IMG_MARK) continue;
             if (c == '\n' || c == '\r' || c == '\t') {
                 if (sb.length() > 0 && sb.charAt(sb.length() - 1) != ' ') sb.append(' ');
             } else {

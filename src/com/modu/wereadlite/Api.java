@@ -418,6 +418,12 @@ public final class Api {
     public static final class ChapterData {
         public String text = "";
         public String html = "";
+        /** 本章 &lt;pre&gt; 代码块的位置与每行原始缩进，排版用；没有代码块时为空。 */
+        public java.util.List<Protocol.CodeBlock> code =
+                new java.util.ArrayList<Protocol.CodeBlock>();
+        /** 本章插图列表，位置对应 text 里的 IMG_MARK。 */
+        public java.util.List<Protocol.ImageBlock> images =
+                new java.util.ArrayList<Protocol.ImageBlock>();
     }
 
     public ChapterData chapter(String bookId, String chapterUid, Context ctx) throws IOException {
@@ -440,7 +446,7 @@ public final class Api {
         }
         ChapterData d = new ChapterData();
         d.html = Protocol.decodeParts(parts);
-        d.text = Protocol.htmlToText(d.html);
+        d.text = Protocol.htmlToText(d.html, d.code, d.images);
         return d;
     }
 

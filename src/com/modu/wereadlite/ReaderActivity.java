@@ -191,6 +191,7 @@ public class ReaderActivity extends Activity implements PageView.Callback,
         page.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(34)));
 
+        Illustrations.init(this, store.compat());
         pageView = new PageView(this);
         pageView.setCallback(this);
         pageView.setSelectListener(this);
@@ -2131,10 +2132,11 @@ public class ReaderActivity extends Activity implements PageView.Callback,
                 @Override
                 public void run() {
                     try {
-                        String raw = LocalBooks.chapterText(
+                        LocalBooks.LocalChapter lc = LocalBooks.chapterData(
                                 ReaderActivity.this, bookId, String.valueOf(chapter.get("uid")));
                         // 老版本导入的 EPUB 正文开头可能残留重复的章节标题，去掉后再排版。
-                        final String body = Protocol.dropRepeatTitle(raw, chapterTitle);
+                        final List<Protocol.ImageBlock> localImgs = lc.images;
+                        final String body = Protocol.dropRepeatTitle(lc.text, chapterTitle, localImgs);
                         ui.post(new Runnable() {
                             @Override
                             public void run() {
@@ -2148,6 +2150,9 @@ public class ReaderActivity extends Activity implements PageView.Callback,
                                 }
                                 autoSkips = 0;
                                 hideOverlay();
+                                // 本地书正文里没有代码块标记：清掉上一章云端书留下的区间
+                                pageView.setCodeBlocks(null);
+                                pageView.setImages(localImgs);
                                 pageView.setText(body, startAtEnd, offset);
                                 store.setLastPos(bookId, chapterIndex, pageView.currentOffset());
                                 if (tocAdapter != null) tocAdapter.notifyDataSetChanged();
@@ -2169,6 +2174,8 @@ public class ReaderActivity extends Activity implements PageView.Callback,
                     ctx = null;
                     currentText = body;
                     hideOverlay();
+                    pageView.setCodeBlocks(null);
+                    pageView.setImages(null);
                     pageView.setText(body, startAtEnd, offset);
                 }
             });
@@ -2189,24 +2196,27 @@ public class ReaderActivity extends Activity implements PageView.Callback,
                         cd = api.chapter(bookId, uid, c);
                     }
                     String text = cd.text;
-                    if (text.trim().length() == 0) {
-                        // 封面页/版权页只有图片，没有可排版的文字：直接略过
-                        final int next = nextReadable(index + 1, 1);
-                        if (next >= 0 && autoSkips < 6) {
-                            autoSkips++;
-                            ui.post(new Runnable() {
-                                @Override
-                                public void run() {
-                                    loadChapter(next, false, 0, true);
-                                }
-                            });
-                            return;
+                    // 既没有文字也没有插图的页才算空白页（纯插图章节现在可以直接展示）
+                    if (text.trim().length() == 0 || text.replace(String.valueOf(Protocol.IMG_MARK), "").trim().length() == 0) {
+                        if (cd.images == null || cd.images.isEmpty()) {
+                            final int next = nextReadable(index + 1, 1);
+                            if (next >= 0 && autoSkips < 6) {
+                                autoSkips++;
+                                ui.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        loadChapter(next, false, 0, true);
+                                    }
+                                });
+                                return;
+                            }
                         }
-                        throw new Exception("本章为图片页，没有可显示的文字");
                     }
                     final String body = text;
                     final String rawHtml = cd.html;
                     final Api.Context context = c;
+                    final List<Protocol.CodeBlock> code = cd.code;
+                    final List<Protocol.ImageBlock> images = cd.images;
                     ui.post(new Runnable() {
                         @Override
                         public void run() {
@@ -2220,6 +2230,8 @@ public class ReaderActivity extends Activity implements PageView.Callback,
                             }
                             autoSkips = 0;
                             hideOverlay();
+                            pageView.setCodeBlocks(code);
+                            pageView.setImages(images);
                             pageView.setText(body, startAtEnd, offset);
                             store.setLastPos(bookId, chapterIndex, pageView.currentOffset());
                             if (tocAdapter != null) tocAdapter.notifyDataSetChanged();
@@ -2259,7 +2271,7 @@ public class ReaderActivity extends Activity implements PageView.Callback,
     private String markTextAt(int start, int end) {
         int from = Math.max(0, start);
         int to = Math.min(currentText.length(), end);
-        return from < to ? currentText.substring(from, to) : "";
+        return from < to ? Protocol.stripImageMarks(currentText.substring(from, to)) : "";
     }
 
     /** 长按选择后的浮动操作条：划线 / 写想法 / 复制 / 查询，贴在选区上方。 */
@@ -2610,9 +2622,30 @@ public class ReaderActivity extends Activity implements PageView.Callback,
                 String mark = String.valueOf(m.get("markText"));
                 if (mark.length() == 0) continue;
                 int at = currentText.indexOf(mark);
+                int len = mark.length();
+                if (at < 0 && currentText.indexOf(Protocol.IMG_MARK) >= 0) {
+                    // 跨插图的划线：忽略 IMG_MARK 对齐，再把纯文本偏移换算回含占位符的章内偏移
+                    String plain = currentText.replace(String.valueOf(Protocol.IMG_MARK), "");
+                    int pAt = plain.indexOf(mark);
+                    if (pAt >= 0) {
+                        at = 0;
+                        int pc = 0;
+                        while (pc < pAt && at < currentText.length()) {
+                            if (currentText.charAt(at) != Protocol.IMG_MARK) pc++;
+                            at++;
+                        }
+                        while (at < currentText.length() && currentText.charAt(at) == Protocol.IMG_MARK) at++;
+                        len = 0;
+                        for (int k = 0; k < mark.length(); k++) {
+                            len++;
+                            while (at + len < currentText.length()
+                                    && currentText.charAt(at + len) == Protocol.IMG_MARK) len++;
+                        }
+                    }
+                }
                 if (at < 0) continue;
                 ranges.add(Integer.valueOf(at));
-                ranges.add(Integer.valueOf(at + mark.length()));
+                ranges.add(Integer.valueOf(at + len));
                 kinds.add(Integer.valueOf(PageView.HL_CLOUD));
             }
         }
@@ -2743,8 +2776,9 @@ public class ReaderActivity extends Activity implements PageView.Callback,
 
     @Override
     public void onNextChapter() {
-        int next = nextReadable(chapterIndex + 1, 1);
-        if (next >= 0) {
+        // 手动翻章不跳过 wordCount=0 的纯图页（可能是章节插画/彩页）
+        int next = chapterIndex + 1;
+        if (next < chapters.size()) {
             loadChapter(next, false, 0);
         } else {
             brief("已经是最后一章了");
@@ -2753,7 +2787,7 @@ public class ReaderActivity extends Activity implements PageView.Callback,
 
     @Override
     public void onPrevChapter() {
-        int prev = nextReadable(chapterIndex - 1, -1);
+        int prev = chapterIndex - 1;
         if (prev >= 0) {
             loadChapter(prev, true, 0);
         } else {
@@ -3113,8 +3147,8 @@ public class ReaderActivity extends Activity implements PageView.Callback,
         final String uid = String.valueOf(chapters.get(chapterIndex).get("uid"));
         final int offset = pageView.currentOffset();
         final int progress = overallProgress(offset);
-        final String summary = currentText.substring(offset,
-                Math.min(currentText.length(), offset + 20));
+        final String summary = Protocol.stripImageMarks(currentText.substring(offset,
+                Math.min(currentText.length(), offset + 20)));
         final Api.Context c = ctx;
         new Thread(new Runnable() {
             @Override

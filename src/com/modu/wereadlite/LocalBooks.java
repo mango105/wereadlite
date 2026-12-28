@@ -220,6 +220,33 @@ public final class LocalBooks {
         return new String(readFile(f), "UTF-8");
     }
 
+    /** 本地书章节内容：正文 + 插图列表（来自 chN.html；没有 HTML 时回退 chN.txt 纯文本）。 */
+    public static final class LocalChapter {
+        public String text = "";
+        public String html = "";
+        public final List<Protocol.ImageBlock> images = new ArrayList<Protocol.ImageBlock>();
+        public final List<Protocol.CodeBlock> code = new ArrayList<Protocol.CodeBlock>();
+    }
+
+    public static LocalChapter chapterData(Context c, String bookId, String uid) throws IOException {
+        LocalChapter lc = new LocalChapter();
+        String html = chapterHtml(c, bookId, uid);
+        if (html != null) {
+            lc.html = html;
+            lc.text = Protocol.htmlToText(html, lc.code, lc.images);
+            return lc;
+        }
+        lc.text = chapterText(c, bookId, uid);
+        return lc;
+    }
+
+    private static String chapterHtml(Context c, String bookId, String uid) throws IOException {
+        int index = Store.parseInt(uid);
+        File f = new File(dirOf(c, bookId), "ch" + index + ".html");
+        if (!f.exists()) return null;
+        return new String(readFile(f), "UTF-8");
+    }
+
     public static void delete(Context c, String bookId) {
         deleteDir(dirOf(c, bookId));
     }
@@ -264,8 +291,9 @@ public final class LocalBooks {
         String format;
         byte[] head = readHead(tmp, 4);
         boolean zip = head.length >= 2 && (head[0] & 0xFF) == 'P' && (head[1] & 0xFF) == 'K';
+        EpubBook epub = null;
         if (zip) {
-            EpubBook epub = parseEpub(tmp);
+            epub = parseEpub(tmp);
             chapters = epub.chapters;
             nav = epub.nav.isEmpty() ? null : epub.nav;
             author = epub.author;
@@ -308,20 +336,50 @@ public final class LocalBooks {
 
         List<String> titles = new ArrayList<String>();
         List<Integer> words = new ArrayList<Integer>();
+        File imgDir = new File(dir, "img");
+        Map<String, String> extracted = new HashMap<String, String>(); // zip路径 -> 本地file: URL
+        ZipFile importZip = null;
+        if (epub != null) {
+            imgDir.mkdirs();
+            try { importZip = new ZipFile(tmp); } catch (IOException ignored) { }
+            epub.zfPath = importZip;
+        }
         for (int i = 0; i < chapters.size(); i++) {
             String[] ch = chapters.get(i);
             String title = ch[0] == null || ch[0].length() == 0 ? ("第 " + (i + 1) + " 节") : ch[0];
             titles.add(title);
-            words.add(Integer.valueOf(ch[1].length()));
             Writer w = null;
             try {
                 w = new OutputStreamWriter(new FileOutputStream(new File(dir, "ch" + i + ".txt")),
                         "UTF-8");
-                w.write(ch[1]);
+                // 本地书纯文本与插图 HTML 的占位符位置保持一致（同一 parser 输出）
+                String plainBody = ch[1];
+                if (epub != null && ch.length > 3 && ch[3] != null
+                        && ch[3].toLowerCase().indexOf("<img") >= 0) {
+                    plainBody = Protocol.htmlToText(ch[3], null, new ArrayList<Protocol.ImageBlock>());
+                }
+                w.write(plainBody);
             } finally {
                 if (w != null) try { w.close(); } catch (IOException ignored) { }
             }
+            words.add(Integer.valueOf(ch[1].length()));
+            // 有插图的章节额外存一份把图片路径换成 file: 的 HTML
+            if (epub != null && epub.zfPath != null && ch.length > 3 && ch[3] != null
+                    && ch[3].toLowerCase().indexOf("<img") >= 0) {
+                epub.pageDir = parent(ch[2] != null ? ch[2] : "");
+                String htmlWithLocal = rewriteLocalImages(epub, imgDir, ch[3], extracted);
+                Writer hw = null;
+                try {
+                    hw = new OutputStreamWriter(new FileOutputStream(new File(dir, "ch" + i + ".html")),
+                            "UTF-8");
+                    hw.write(htmlWithLocal);
+                } finally {
+                    if (hw != null) try { hw.close(); } catch (IOException ignored) { }
+                }
+            }
         }
+
+        if (importZip != null) try { importZip.close(); } catch (IOException ignored) { }
 
         StringBuilder sb = new StringBuilder();
         sb.append("{\"title\":").append(Json.quote(base));
@@ -424,12 +482,75 @@ public final class LocalBooks {
 
     /** EPUB 解析产物：章节正文 + 元数据 + 封面 + 带层级的目录。 */
     static final class EpubBook {
-        final List<String[]> chapters = new ArrayList<String[]>();   // [title, text]
+        /** [title, text, rawHtml]；rawHtml 用于含图章节生成带本地图片路径的 chN.html。 */
+        final List<String[]> chapters = new ArrayList<String[]>();
         final List<String[]> nav = new ArrayList<String[]>();        // [title, chapterIndex, level]
         String author = "";
         String title = "";
         byte[] cover;          // 封面图原始字节，可能为 null
         String coverExt = "jpg";
+        ZipFile zfPath;
+        String baseDir = "";
+        String pageDir = "";
+    }
+
+    /** 把章节 HTML 里的相对图片 src 抽出来落盘并替换成 file: 绝对 URL，供 htmlToText 直接解析。 */
+    private static String rewriteLocalImages(EpubBook book, File imgDir, String html,
+                                             Map<String, String> extracted) {
+        Matcher m = Pattern.compile("(?is)<img\\b[^>]*>") .matcher(html);
+        StringBuffer sb = new StringBuffer(html.length());
+        while (m.find()) {
+            String tag = m.group();
+            String src = null;
+            Matcher sm = Pattern.compile("(?i)(?:^|\\s)src\\s*=\\s*([\"'])(.*?)\\1").matcher(tag);
+            if (sm.find()) src = sm.group(2);
+            if (src == null || src.startsWith("data:")) continue;
+            String zipPath = join(book.pageDir, src);
+            String local = extracted.get(zipPath);
+            if (local == null) {
+                byte[] bytes;
+                try {
+                    bytes = readEntry(book.zfPath, zipPath);
+                } catch (IOException ioe) {
+                    continue;
+                }
+                if (bytes == null || bytes.length < 32) continue;
+                String ext = "jpg";
+                String low = zipPath.toLowerCase();
+                if (low.endsWith(".png")) ext = "png";
+                else if (low.endsWith(".gif")) ext = "gif";
+                else if (low.endsWith(".webp")) ext = "webp";
+                else if (low.endsWith(".svg")) ext = "svg";
+                File out = new File(imgDir, "i" + extracted.size() + "." + ext);
+                FileOutputStream fos = null;
+                try {
+                    fos = new FileOutputStream(out);
+                    fos.write(bytes);
+                    fos.close();
+                } catch (Exception e) {
+                    try { if (fos != null) fos.close(); } catch (IOException ignored) { }
+                    continue;
+                }
+                local = "file:" + out.getAbsolutePath();
+                extracted.put(zipPath, local);
+            }
+            // 去掉原 src，替换为 file: URL；若没有 data-ratio 则预读真实高宽比写进去，避免首次猜值重排
+            String cleanTag = tag.replace(src, local);
+            if (!cleanTag.toLowerCase().contains("data-ratio")) {
+                String path = local.substring(5);
+                android.graphics.BitmapFactory.Options opt = new android.graphics.BitmapFactory.Options();
+                opt.inJustDecodeBounds = true;
+                android.graphics.BitmapFactory.decodeFile(path, opt);
+                if (opt.outWidth > 0 && opt.outHeight > 0) {
+                    String ratio = String.valueOf((float) opt.outHeight / opt.outWidth);
+                    cleanTag = cleanTag.substring(0, cleanTag.length() - 1)
+                            + " data-ratio=\"" + ratio + "\"/>";
+                }
+            }
+            m.appendReplacement(sb, Matcher.quoteReplacement(cleanTag));
+        }
+        m.appendTail(sb);
+        return sb.toString();
     }
 
     private static EpubBook parseEpub(File f) throws Exception {
@@ -441,6 +562,7 @@ public final class LocalBooks {
             if (opfPath == null) throw new IOException("EPUB 缺少 OPF");
             String opf = new String(readEntry(zip, opfPath), "UTF-8");
             String baseDir = parent(opfPath);
+            book.baseDir = baseDir;
 
             // opf 元数据：书名 / 作者 / 封面
             book.title = firstTag(opf, "title");
@@ -520,7 +642,7 @@ public final class LocalBooks {
             // spine 顺序取正文：扉页 / 版权页这类短页也保留（官方目录里它们是独立条目），
             // 只跳过纯封面页和近乎空白的页——封面自己有图展示，留着反而重复。
             Matcher ref = Pattern.compile("<itemref\\b[^>]*>", Pattern.CASE_INSENSITIVE).matcher(opf);
-            List<String[]> pages = new ArrayList<String[]>();    // [zip路径, title, text]
+            List<String[]> pages = new ArrayList<String[]>();    // [zip路径, title, text, rawHtml]
             List<Integer> pageSp = new ArrayList<Integer>();     // 与 pages 对齐：spine 序号
             Map<String, Integer> spinePos = new HashMap<String, Integer>();  // zip路径 -> spine 序号
             int sp = 0;
@@ -534,9 +656,13 @@ public final class LocalBooks {
                 if (dupPage(pages, path)) continue;              // 同一文件多次进 spine
                 byte[] bytes = readEntry(zip, path);
                 if (bytes == null) continue;
+                String rawHtml = decode(bytes);
                 String low = strip(href).toLowerCase();
-                String text = Protocol.htmlToText(decode(bytes)).trim();
-                if (low.contains("cover") || text.length() < 8) {
+                List<Protocol.ImageBlock> ims = new ArrayList<Protocol.ImageBlock>();
+                String parsedText = Protocol.htmlToText(rawHtml, null, ims).trim();
+                boolean hasImg = !ims.isEmpty();
+                // 纯插图页（非封面文件本身）也保留，让用户能读到插图；封面页交给封面展示
+                if (low.contains("cover") || (parsedText.length() < 8 && !hasImg)) {
                     spinePos.put(path, Integer.valueOf(sp));     // 封面 / 空白页：只记位置不进正文
                     continue;
                 }
@@ -547,14 +673,13 @@ public final class LocalBooks {
                 }
                 if (title == null || title.length() == 0) {
                     Matcher tm = Pattern.compile("<title>(.*?)</title>",
-                            Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(
-                            new String(bytes, "UTF-8"));
+                            Pattern.CASE_INSENSITIVE | Pattern.DOTALL).matcher(rawHtml);
                     title = tm.find() ? Protocol.htmlToText(tm.group(1)).trim() : "";
                 }
                 if (title == null || title.length() == 0) {
                     title = "第 " + (pages.size() + 1) + " 节";
                 }
-                pages.add(new String[]{path, title, dropLeading(text, title)});
+                pages.add(new String[]{path, title, dropLeading(parsedText, title), rawHtml});
                 pageSp.add(Integer.valueOf(sp));
             }
 
@@ -575,7 +700,8 @@ public final class LocalBooks {
             }
 
             for (String[] p : pages) {
-                book.chapters.add(new String[]{p[1], p[2]});
+                // [title, plainText, zipPath, rawHtml]
+                book.chapters.add(new String[]{p[1], p[2], p[0], p[3]});
             }
         } finally {
             try { zip.close(); } catch (IOException ignored) { }

@@ -193,7 +193,7 @@ final class Bookmarks {
         StringBuilder sb = new StringBuilder();
         for (int i = from; i < to && sb.length() < EXCERPT_LEN; i++) {
             char c = text.charAt(i);
-            if (c == '\n' || c == '\r' || c == '\t' || c == ' ') {
+            if (c == '\n' || c == '\r' || c == '\t' || c == ' ' || c == Protocol.IMG_MARK) {
                 if (sb.length() > 0 && sb.charAt(sb.length() - 1) != ' ') sb.append(' ');
             } else {
                 sb.append(c);
